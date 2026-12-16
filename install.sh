@@ -1,6 +1,297 @@
 #!/bin/bash
 set -e
-echo "🚀 Installing Anon Chat..."
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# --- Parse flags ---
+MODE="install"
+if [ "$#" -gt 1 ]; then
+  echo "❌ Too many arguments."
+  echo "Usage: sudo bash install.sh [--uninstall]"
+  exit 1
+fi
+case "${1:-}" in
+  "")
+    ;;
+  --uninstall|-u)
+    MODE="uninstall"
+    ;;
+  --help|-h)
+    echo "Usage: sudo bash install.sh [--uninstall]"
+    exit 0
+    ;;
+  *)
+    echo "❌ Unknown option: $1"
+    echo "Usage: sudo bash install.sh [--uninstall]"
+    exit 1
+    ;;
+esac
+
+if [ "$MODE" = "install" ]; then
+  echo "🚀 Installing Anon Chat..."
+else
+  echo "🗑️  Uninstalling Anon Chat..."
+fi
+
+# --- Helpers ---
+confirm_yes_no() {
+  local prompt="$1"
+  local reply=""
+  read -r -p "$prompt [y/N]: " reply || reply=""
+  case "$reply" in
+    [yY]|[yY][eE][sS]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+array_contains() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  return 1
+}
+
+is_safe_delete_path() {
+  local target="$1"
+  [ -n "$target" ] || return 1
+  while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
+    target="${target%/}"
+  done
+  case "$target" in
+    /|/bin|/boot|/data|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var)
+      return 1
+      ;;
+  esac
+  # Never delete the script directory itself or any parent of it
+  case "$SCRIPT_DIR" in
+    "$target"|"$target"/*)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+detect_compose_optional() {
+  COMPOSE=""
+  if command -v docker-compose &> /dev/null; then
+    COMPOSE="docker-compose"
+  elif command -v docker &> /dev/null && docker compose version &> /dev/null; then
+    COMPOSE="docker compose"
+  fi
+}
+
+# --- Detect existing installation ---
+detect_existing_install() {
+  HAS_EXISTING=false
+  HAS_CONTAINER=false
+  HAS_SYSTEMD=false
+  CONTAINER_STATUS=""
+  CONTAINER_IMAGE_ID=""
+  CONTAINER_IMAGE_REF=""
+  COMPOSE_WORKDIR=""
+  EXISTING_VOLUMES=()
+  EXISTING_BIND_DIRS=()
+
+  if command -v docker &> /dev/null; then
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "anon-chat"; then
+      HAS_CONTAINER=true
+      HAS_EXISTING=true
+      CONTAINER_STATUS=$(docker inspect --format '{{.State.Status}}' anon-chat 2>/dev/null || true)
+      CONTAINER_IMAGE_ID=$(docker inspect --format '{{.Image}}' anon-chat 2>/dev/null || true)
+      CONTAINER_IMAGE_REF=$(docker inspect --format '{{.Config.Image}}' anon-chat 2>/dev/null || true)
+      COMPOSE_WORKDIR=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' anon-chat 2>/dev/null || true)
+      if [ "$COMPOSE_WORKDIR" = "<no value>" ]; then
+        COMPOSE_WORKDIR=""
+      fi
+
+      local raw_binds=()
+      local mtype mname msrc mdst
+      while IFS='|' read -r mtype mname msrc mdst; do
+        case "$mtype" in
+          volume)
+            if [ -n "$mname" ] && ! array_contains "$mname" "${EXISTING_VOLUMES[@]}"; then
+              EXISTING_VOLUMES+=("$mname")
+            fi
+            ;;
+          bind)
+            if [ -n "$msrc" ]; then
+              msrc="${msrc%/}"
+              if [ -n "$msrc" ] && ! array_contains "$msrc" "${raw_binds[@]}"; then
+                raw_binds+=("$msrc")
+              fi
+            fi
+            ;;
+        esac
+      done < <(docker inspect anon-chat --format '{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}{{"\n"}}{{end}}' 2>/dev/null || true)
+
+      # Omit nested subdirectories (e.g. .../public/uploads when .../public is already listed)
+      local b other is_nested
+      for b in "${raw_binds[@]}"; do
+        is_nested=false
+        for other in "${raw_binds[@]}"; do
+          if [ "$b" != "$other" ] && [[ "$b" == "$other/"* ]]; then
+            is_nested=true
+            break
+          fi
+        done
+        if [ "$is_nested" = false ] && ! array_contains "$b" "${EXISTING_BIND_DIRS[@]}"; then
+          EXISTING_BIND_DIRS+=("$b")
+        fi
+      done
+    fi
+
+    local vol
+    while IFS= read -r vol; do
+      if [ -n "$vol" ] && ! array_contains "$vol" "${EXISTING_VOLUMES[@]}"; then
+        EXISTING_VOLUMES+=("$vol")
+        HAS_EXISTING=true
+      fi
+    done < <(docker volume ls -q 2>/dev/null | grep -E '(^|[_-])(chat-data|chat-uploads)$' || true)
+  fi
+
+  if [ -f /etc/systemd/system/anon-chat.service ]; then
+    HAS_SYSTEMD=true
+    HAS_EXISTING=true
+  fi
+}
+
+print_existing_install() {
+  echo ""
+  echo "⚠️  Existing Anon Chat installation detected:"
+  if [ "$HAS_CONTAINER" = true ]; then
+    echo "   • Docker container: anon-chat (${CONTAINER_STATUS:-present})"
+  fi
+  if [ -n "$COMPOSE_WORKDIR" ]; then
+    echo "   • Compose folder:   $COMPOSE_WORKDIR"
+  fi
+  if [ "$HAS_SYSTEMD" = true ]; then
+    echo "   • Systemd service:  /etc/systemd/system/anon-chat.service"
+  fi
+  if [ "${#EXISTING_VOLUMES[@]}" -gt 0 ]; then
+    echo "   • Docker volumes:   ${EXISTING_VOLUMES[*]}"
+  fi
+  if [ "${#EXISTING_BIND_DIRS[@]}" -gt 0 ]; then
+    echo "   • Data folders:     ${EXISTING_BIND_DIRS[*]}"
+  fi
+  echo ""
+}
+
+uninstall_anon_chat() {
+  detect_compose_optional
+
+  # Ask about deleting persisted data before removing container/volumes
+  local delete_data=false
+  if [ "${#EXISTING_VOLUMES[@]}" -gt 0 ] || [ "${#EXISTING_BIND_DIRS[@]}" -gt 0 ]; then
+    echo "💾 Existing chat data was found:"
+    local v d
+    for v in "${EXISTING_VOLUMES[@]}"; do
+      echo "   • Docker volume: $v"
+    done
+    for d in "${EXISTING_BIND_DIRS[@]}"; do
+      echo "   • Host folder:   $d"
+    done
+    if confirm_yes_no "Also delete this chat data and uploaded files? (No keeps your history)"; then
+      delete_data=true
+    fi
+  fi
+
+  echo ""
+  echo "🗑️  Removing Anon Chat..."
+
+  # Stop & remove compose stack (prefer the original working dir if available)
+  if [ -n "$COMPOSE" ]; then
+    if [ -n "$COMPOSE_WORKDIR" ] && [ -d "$COMPOSE_WORKDIR" ] && { [ -f "$COMPOSE_WORKDIR/docker-compose.yml" ] || [ -f "$COMPOSE_WORKDIR/compose.yml" ]; }; then
+      (cd "$COMPOSE_WORKDIR" && $COMPOSE down --rmi local --remove-orphans) 2>/dev/null || true
+    elif [ "$HAS_CONTAINER" = true ] && { [ -f "$SCRIPT_DIR/docker-compose.yml" ] || [ -f "$SCRIPT_DIR/compose.yml" ]; }; then
+      (cd "$SCRIPT_DIR" && $COMPOSE down --rmi local --remove-orphans) 2>/dev/null || true
+    fi
+  fi
+
+  # Fallback: remove container and image directly if still present
+  if command -v docker &> /dev/null; then
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "anon-chat"; then
+      docker rm -f anon-chat >/dev/null 2>&1 || true
+    fi
+    if [ -n "$CONTAINER_IMAGE_REF" ]; then
+      docker rmi "$CONTAINER_IMAGE_REF" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$CONTAINER_IMAGE_ID" ]; then
+      docker rmi "$CONTAINER_IMAGE_ID" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # Stop, disable, and remove systemd service if present
+  if [ "$HAS_SYSTEMD" = true ]; then
+    systemctl stop anon-chat 2>/dev/null || true
+    systemctl disable anon-chat 2>/dev/null || true
+    rm -f /etc/systemd/system/anon-chat.service
+    systemctl daemon-reload 2>/dev/null || true
+    echo "✅ Removed systemd service anon-chat.service"
+  fi
+
+  # Remove or preserve chat data
+  if [ "$delete_data" = true ]; then
+    local v d
+    for v in "${EXISTING_VOLUMES[@]}"; do
+      if docker volume rm "$v" >/dev/null 2>&1; then
+        echo "✅ Removed Docker volume: $v"
+      else
+        echo "⚠️  Could not remove Docker volume: $v"
+      fi
+    done
+    for d in "${EXISTING_BIND_DIRS[@]}"; do
+      if is_safe_delete_path "$d"; then
+        if [ -e "$d" ]; then
+          rm -rf -- "$d"
+          echo "✅ Removed data folder: $d"
+        fi
+      else
+        echo "⚠️  Skipped unsafe path (remove manually if intended): $d"
+      fi
+    done
+  elif [ "${#EXISTING_VOLUMES[@]}" -gt 0 ] || [ "${#EXISTING_BIND_DIRS[@]}" -gt 0 ]; then
+    echo "ℹ️  Kept existing chat data and uploads."
+  fi
+
+  echo "✅ Anon Chat uninstalled."
+}
+
+# --- Handle uninstall mode or existing installation before installing deps ---
+detect_existing_install
+
+if [ "$MODE" = "uninstall" ]; then
+  if [ "$HAS_EXISTING" = false ]; then
+    echo "ℹ️  No existing Anon Chat installation found."
+    exit 0
+  fi
+  print_existing_install
+  if ! confirm_yes_no "Uninstall Anon Chat?"; then
+    echo "ℹ️  Uninstall cancelled."
+    exit 0
+  fi
+  uninstall_anon_chat
+  echo ""
+  echo "💡 To also remove the project files, delete: $SCRIPT_DIR"
+  echo "   (And remove any Caddy/Nginx config or firewall rule for port 3000 if no longer needed.)"
+  exit 0
+fi
+
+if [ "$HAS_EXISTING" = true ]; then
+  print_existing_install
+  if confirm_yes_no "Uninstall the existing installation and reinstall?"; then
+    uninstall_anon_chat
+    echo ""
+    echo "🔄 Proceeding with reinstall..."
+    echo ""
+  else
+    echo "ℹ️  Installation cancelled. Existing Anon Chat installation was left unchanged."
+    exit 0
+  fi
+fi
 
 # --- Auto-detect OS ---
 if [ -f /etc/os-release ]; then
@@ -273,7 +564,7 @@ else
 fi
 
 # --- Build and start ---
-cd "$(dirname "$0")"
+cd "$SCRIPT_DIR"
 $COMPOSE down 2>/dev/null || true
 $COMPOSE build
 $COMPOSE up -d
