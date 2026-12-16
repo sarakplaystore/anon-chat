@@ -64,13 +64,16 @@ Also open **TCP 3000** in your VPS provider's control panel / security group (Di
 
 ## 🧭 What the installer asks
 
-1. It detects your OS and updates packages.
-2. It installs Docker + Docker Compose (if not present).
-3. It lists disks/mounts with free space:
+1. If an existing Anon Chat installation is detected (Docker container, data volumes, or systemd service), it asks whether to **uninstall and reinstall**:
+   - choose **No** (default) to cancel without touching the existing install,
+   - choose **Yes** to uninstall first (and separately choose whether to delete saved chat data/uploads — defaults to **No** to keep history), then proceed with reinstalling.
+2. It detects your OS and updates packages.
+3. It installs Docker + Docker Compose (if not present).
+4. It lists disks/mounts with free space:
    - pick a **number** to browse that disk and drill into folders,
    - press **Enter** to type your own public/private data paths.
-4. It writes `docker-compose.yml` with bind mounts, builds the image and starts it.
-5. It prints the URL and the exact paths of `messages.json` and the `uploads/` folders.
+5. It writes `docker-compose.yml` with bind mounts, builds the image and starts it.
+6. It prints the URL and the exact paths of `messages.json` and the `uploads/` folders.
 
 Keep those printed paths — that is where all chat history and files live. Back them up to move servers.
 
@@ -162,7 +165,46 @@ docker compose down                       # stop
 git pull && docker compose up -d --build  # update to latest version
 ```
 
+You can also re-run `sudo bash install.sh` — if an existing install is found, it asks whether to uninstall and reinstall (keeping your chat data by default).
+
 Installed from the tar download instead? Re-run the Option 2 command with a different folder name, then copy your `messages.json` + `uploads/` across.
+
+---
+
+## 🗑️ Uninstall
+
+### Using the installer (recommended)
+
+```bash
+cd ~/anon-chat
+sudo bash install.sh --uninstall
+```
+
+The uninstaller detects any existing `anon-chat` container, Docker volumes, bind-mounted data folders, and `anon-chat.service`. It asks to confirm before uninstalling, and separately asks whether to delete your saved chat data and uploads (defaults to **No** so history is preserved unless you confirm).
+
+### Manual Docker uninstall
+
+```bash
+cd ~/anon-chat
+docker compose down --rmi local            # keep chat data & uploads
+# docker compose down -v --rmi local       # also delete Docker volumes (permanent!)
+```
+
+### Manual Node.js / systemd uninstall
+
+```bash
+sudo systemctl disable --now anon-chat
+sudo rm -f /etc/systemd/system/anon-chat.service
+sudo systemctl daemon-reload
+```
+
+### Clean up remaining files (optional)
+
+```bash
+rm -rf ~/anon-chat                         # delete the repo folder
+```
+
+If you no longer need them, also remove any bind-mounted data folders, Caddy/Nginx site config, and firewall rule for port 3000.
 
 ---
 
@@ -196,7 +238,7 @@ Private-room upload size is derived from free disk space on the VPS automaticall
 | `push-store.js` | Web Push subscriptions store |
 | `public/index.html` | Chat UI |
 | `public/service-worker.js` | Push notification service worker |
-| `install.sh` | One-command VPS installer |
+| `install.sh` | One-command VPS installer & uninstaller |
 | `Dockerfile` / `docker-compose.yml` | Container build & orchestration |
 | `Data/public`, `Data/private` | `messages.json` per room (Docker volumes by default) |
 | `/tmp/chat-uploads` | Uploaded files (volume `chat-uploads`) |
