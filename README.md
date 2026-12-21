@@ -4,6 +4,8 @@ Anonymous chat with file sharing — Node.js + Socket.IO, ships with Docker and 
 
 - No account, no signup — pick a display name and chat
 - `#Public` room and password-protected `#Private` room
+- Password is chosen **during install** and stored as a salted **scrypt** hash (never in plain text)
+- **Passkeys**: save Face ID / fingerprint / Windows Hello on your device to unlock `#Private` without typing the password
 - Photo & file upload, push notifications, anti-spam rate limits
 - Messages persist on disk; files auto-expire after 6 months
 
@@ -22,7 +24,7 @@ cd anon-chat
 sudo bash install.sh
 ```
 
-The installer auto-detects your OS, installs Docker + Compose if missing, lets you choose where chat data lives, then builds and starts the container.
+The installer auto-detects your OS, installs Docker + Compose if missing, asks you to pick a **private room password**, lets you choose where chat data lives, then builds and starts the container.
 
 ### Option 2 — no git needed (download ZIP/tar and install)
 
@@ -44,7 +46,7 @@ curl -fsSL https://github.com/sarakplaystore/anon-chat/archive/refs/heads/main.t
 http://YOUR_SERVER_IP:3000
 ```
 
-Private room password: **`321`** (change it — see [Config](#config)).
+Private room password: whatever you typed during installation (press **Enter** at the prompt to keep the default **`321`** — change it later with `docker exec -it anon-chat node set-password.js`).
 
 ---
 
@@ -72,8 +74,9 @@ Also open **TCP 3000** in your VPS provider's control panel / security group (Di
 4. It lists disks/mounts with free space:
    - pick a **number** to browse that disk and drill into folders,
    - press **Enter** to type your own public/private data paths.
-5. It writes `docker-compose.yml` with bind mounts, builds the image and starts it.
-6. It prints the URL and the exact paths of `messages.json` and the `uploads/` folders.
+5. It asks for a **private room password** (entered twice, hidden input, min 4 chars — Enter keeps the default `321`). The password is encrypted with **scrypt + a random salt** inside the freshly built container and written to `Data/private/password.json` (mode `600`) — the plain text is never stored or written to disk. Existing saved passkeys are revoked, since they were unlocked by the old password.
+6. It writes `docker-compose.yml` with bind mounts, builds the image, encrypts the password into the data folder and starts it.
+7. It prints the URL and the exact paths of `messages.json` and the `uploads/` folders.
 
 Keep those printed paths — that is where all chat history and files live. Back them up to move servers.
 
@@ -129,9 +132,9 @@ The server creates `Data/public`, `Data/private` and `/tmp/chat-uploads` automat
 
 ---
 
-## 🔒 HTTPS (needed for push notifications)
+## 🔒 HTTPS (needed for push notifications & passkeys)
 
-Browsers only allow Web Push and service workers on **HTTPS** (or `localhost`). Point a domain at your VPS and put Caddy in front of it:
+Browsers only allow Web Push, service workers and **passkeys** on **HTTPS** (or `localhost`). Point a domain at your VPS and put Caddy in front of it:
 
 ```bash
 sudo apt install -y caddy
@@ -155,6 +158,26 @@ Caddy gets a free Let's Encrypt certificate automatically. Then open `https://ch
 
 ---
 
+## 🔑 Passkeys (passwordless #Private)
+
+Once HTTPS is in place, the `#Private` password prompt offers two extras:
+
+- **💾 Save a passkey on this device** — after you enter the correct password, tick this box and the browser offers to save a passkey (Face ID, fingerprint, Windows Hello, screen lock PIN, or a synced passkey from your phone/password manager). Registering a passkey still requires the room password, so strangers can't bind one.
+- **🔑 Sign in with passkey** — on later visits, click this button instead of typing the password; the browser verifies you locally and the server unlocks the room for that join.
+
+Details:
+
+- Only **public keys** are stored, in `Data/private/passkeys.json` — no private material ever touches the server. Sign-ins are verified with WebAuthn and produce a 5-minute HMAC join token.
+- Passkeys are scoped to the exact site (`rpId`) they were created on — `https://chat.example.com` and `http://YOUR_IP:3000` count as different sites.
+- Over plain `http://` (not localhost) the buttons are hidden and a hint explains that HTTPS is required.
+- **Revoke all passkeys** when changing the password:
+
+```bash
+docker exec -it anon-chat node set-password.js     # answers "Also revoke all saved passkeys?" with y
+```
+
+---
+
 ## 🛠 Manage & update
 
 ```bash
@@ -165,7 +188,15 @@ docker compose down                       # stop
 git pull && docker compose up -d --build  # update to latest version
 ```
 
-You can also re-run `sudo bash install.sh` — if an existing install is found, it asks whether to uninstall and reinstall (keeping your chat data by default).
+You can also re-run `sudo bash install.sh` — if an existing install is found, it asks whether to uninstall and reinstall (keeping your chat data by default), then asks for the private room password again.
+
+### Change the private room password later
+
+```bash
+docker exec -it anon-chat node set-password.js
+```
+
+It asks for the new password twice (hidden), stores only a salted **scrypt** hash in `Data/private/password.json`, and offers to revoke all saved passkeys. Without Docker (plain Node.js): `node set-password.js` or `npm run set-password` in the project folder.
 
 Installed from the tar download instead? Re-run the Option 2 command with a different folder name, then copy your `messages.json` + `uploads/` across.
 
@@ -219,7 +250,7 @@ docker compose up -d --build
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `3000` | Listening port |
-| `PRIVATE_PASSWORD_HASH` | sha256 of `321` | Private room password — replace with `printf 'yourpassword' \| sha256sum` |
+| Private room password | `321` if no password file exists | Chosen by the installer / `set-password.js` — stored as a salted **scrypt** hash in `Data/private/password.json` (never edit `server.js` for this) |
 | `FILE_EXPIRY` | `180` days | Auto-delete uploaded files after this |
 | `MESSAGE_EXPIRY` | `null` | Set ms value to auto-delete messages |
 | `RATE_LIMIT` | 10 msgs / 30 s | Anti-spam limits, mute duration, upload limits |
@@ -234,13 +265,17 @@ Private-room upload size is derived from free disk space on the VPS automaticall
 | Path | Purpose |
 | --- | --- |
 | `server.js` | Main server (Express + Socket.IO) |
+| `password-util.js` | scrypt password hashing/verification |
+| `set-password.js` | CLI to set/change the private room password |
+| `passkey-store.js` | Passkey (WebAuthn) public-key store |
 | `upload-store.js` | Uploaded-file metadata store |
 | `push-store.js` | Web Push subscriptions store |
-| `public/index.html` | Chat UI |
+| `public/index.html` | Chat UI (incl. passkey sign-in) |
 | `public/service-worker.js` | Push notification service worker |
 | `install.sh` | One-command VPS installer & uninstaller |
+| `test/passkey.test.js` | Password + passkey integration test (`npm test`) |
 | `Dockerfile` / `docker-compose.yml` | Container build & orchestration |
-| `Data/public`, `Data/private` | `messages.json` per room (Docker volumes by default) |
+| `Data/public`, `Data/private` | `messages.json` per room, `password.json`, `passkeys.json` (Docker volumes by default) |
 | `/tmp/chat-uploads` | Uploaded files (volume `chat-uploads`) |
 
 ---
@@ -252,7 +287,8 @@ Private-room upload size is derived from free disk space on the VPS automaticall
 | Page doesn't load | Port 3000 blocked — open it on the OS firewall **and** the provider firewall |
 | `permission denied` on `install.sh` | Run with `sudo bash install.sh` |
 | Container keeps restarting | `docker compose logs --tail=50` and check the error |
-| Private room rejects password `321` | `PRIVATE_PASSWORD_HASH` was edited — recompute the sha256 hash |
+| Private room rejects a password you set | Run `docker exec -it anon-chat node set-password.js` to set it again (the hash lives in `Data/private/password.json`) |
+| Passkey buttons don't appear | Passkeys need HTTPS (or `localhost`) — add a domain + Caddy, then reload |
 | Notifications never arrive | No HTTPS, or the browser blocked permission — use a domain + Caddy |
 | Uploads fail on big files | Increase `client_max_body_size` in Nginx or upload through Caddy/port 3000 directly |
 | Lost chat history after redeploy | Bind mounts were changed — restore the previous `Data/public` + `Data/private` folders |
