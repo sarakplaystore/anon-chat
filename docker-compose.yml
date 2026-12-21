@@ -1,6 +1,7 @@
 services:
   anon-chat:
     build: .
+    image: anon-chat:local
     container_name: anon-chat
     restart: unless-stopped
     ports:

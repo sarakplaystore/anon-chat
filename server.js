@@ -12,12 +12,11 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { maxHttpBufferSize: 10 * 1024 * 1024 * 1024 });
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const crypto = require("crypto");
-const PRIVATE_PASSWORD_HASH = "8d23cf6c86e834a7aa6eded54c26ce2bb2e74903538c61bdd5d2197997ab2f72";
 const MESSAGE_EXPIRY = null;
 const FILE_EXPIRY = 180 * 24 * 60 * 60 * 1000;
-const DATA_DIR = path.join(__dirname, "Data");
+const DATA_DIR = process.env.ANON_DATA_DIR || path.join(__dirname, "Data");
 const UPLOAD_DIR = "/tmp/chat-uploads";
 const UPLOAD_PUBLIC = path.join(UPLOAD_DIR, "public");
 const UPLOAD_PRIVATE = path.join(UPLOAD_DIR, "private");
@@ -77,6 +76,9 @@ try {
   });
 } catch {}
 
+// Trust proxy headers (X-Forwarded-*) so WebAuthn origin/RP ID are correct
+// when TLS is terminated by Caddy/Nginx in front of the app.
+app.set("trust proxy", true);
 app.use(express.static(path.join(__dirname, "public")));
 app.use("/uploads/public", express.static(UPLOAD_PUBLIC));
 app.use("/uploads/private", express.static(UPLOAD_PRIVATE));
@@ -129,6 +131,214 @@ function sendPushToAll(payload) {
     });
   });
 }
+
+// --- Private room password (scrypt hash in Data/private/password.json) ---
+const passwordUtil = require("./password-util");
+const passkeyStore = require("./passkey-store");
+
+function loadStoredPassword() {
+  try { return JSON.parse(fs.readFileSync(path.join(DATA_PRIVATE, "password.json"), "utf8")); }
+  catch { return null; }
+}
+function checkPrivatePassword(password) {
+  return passwordUtil.verifyPassword(password, loadStoredPassword());
+}
+
+// --- Short-lived HMAC token: proves a passkey sign-in without retyping the password ---
+function loadTokenSecret() {
+  const file = path.join(DATA_PRIVATE, ".token-secret");
+  try {
+    const s = fs.readFileSync(file, "utf8");
+    if (/^[0-9a-f]{64}$/.test(s)) return s;
+  } catch {}
+  const s = crypto.randomBytes(32).toString("hex");
+  try { fs.writeFileSync(file, s, { mode: 0o600 }); } catch {}
+  return s;
+}
+const TOKEN_SECRET = loadTokenSecret();
+function issuePrivateToken() {
+  const exp = Date.now() + 5 * 60 * 1000; // valid 5 minutes, per join attempt
+  const sig = crypto.createHmac("sha256", TOKEN_SECRET).update("private:" + exp).digest("hex");
+  return exp + "." + sig;
+}
+function verifyPrivateToken(token) {
+  if (typeof token !== "string" || !/^\d{13}\.[0-9a-f]{64}$/.test(token)) return false;
+  const expStr = token.slice(0, 13);
+  if (Date.now() > Number(expStr)) return false;
+  const expect = crypto.createHmac("sha256", TOKEN_SECRET).update("private:" + expStr).digest("hex");
+  try {
+    const a = Buffer.from(token.slice(14), "hex");
+    const b = Buffer.from(expect, "hex");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch { return false; }
+}
+
+// --- Passkeys (WebAuthn) — passwordless unlock for #Private ---
+const {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+} = require("@simplewebauthn/server");
+const { isoBase64URL } = require("@simplewebauthn/server/helpers");
+
+// WebAuthn needs a secure context (HTTPS or localhost) — the UI hides passkey
+// features otherwise, but the endpoints stay harmless if called directly.
+function webAuthnOrigin(req) {
+  const host = req.get("x-forwarded-host") || req.get("host") || req.hostname;
+  return req.protocol + "://" + host;
+}
+function webAuthnRpID(req) {
+  return req.hostname;
+}
+
+const CHALLENGE_TTL = 5 * 60 * 1000;
+const pendingChallenges = new Map(); // challenge -> { type: "reg" | "auth", expires }
+function putChallenge(type, challenge) {
+  const now = Date.now();
+  for (const [k, v] of pendingChallenges) if (v.expires < now) pendingChallenges.delete(k);
+  pendingChallenges.set(challenge, { type, expires: now + CHALLENGE_TTL });
+}
+function takeChallenge(type, challenge) {
+  if (!challenge) return null;
+  const c = pendingChallenges.get(challenge);
+  if (!c || c.type !== type || c.expires < Date.now()) return null;
+  pendingChallenges.delete(challenge);
+  return challenge;
+}
+function parseClientData(response) {
+  try {
+    const buf = isoBase64URL.toBuffer(response.response.clientDataJSON);
+    return JSON.parse(Buffer.from(buf).toString("utf8"));
+  } catch { return null; }
+}
+
+// Step 1 of registration: prove the room password, then get WebAuthn options.
+app.post("/passkey/register/options", (req, res) => {
+  const { password, label } = req.body || {};
+  if (!checkPrivatePassword(password)) return res.status(401).json({ error: "Wrong password" });
+  const rpID = webAuthnRpID(req);
+  const existing = passkeyStore.getAll().filter(c => !c.rpId || c.rpId === rpID);
+  generateRegistrationOptions({
+    rpName: "Anon Chat",
+    rpID,
+    userName: String(label || "anon-passkey").substring(0, 64),
+    userID: crypto.randomBytes(16),
+    attestationType: "none",
+    excludeCredentials: existing.map(c => ({ id: c.id, transports: c.transports })),
+    authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+    timeout: 60000,
+  }).then(options => {
+    putChallenge("reg", options.challenge);
+    res.json({ options });
+  }).catch(e => {
+    console.error("passkey register options:", e);
+    res.status(500).json({ error: "Could not create passkey options" });
+  });
+});
+
+// Step 2 of registration: verify the authenticator's attestation and store the public key.
+app.post("/passkey/register/verify", (req, res) => {
+  const { response, label } = req.body || {};
+  if (!response || !response.response || !response.response.clientDataJSON) {
+    return res.status(400).json({ error: "Bad passkey response" });
+  }
+  const clientData = parseClientData(response);
+  if (!clientData || clientData.type !== "webauthn.create") {
+    return res.status(400).json({ error: "Bad client data" });
+  }
+  const expectedChallenge = takeChallenge("reg", clientData.challenge);
+  if (!expectedChallenge) return res.status(400).json({ error: "Passkey challenge expired — try again" });
+  const rpID = webAuthnRpID(req);
+  const origin = webAuthnOrigin(req);
+  verifyRegistrationResponse({
+    response,
+    expectedChallenge,
+    expectedOrigin: origin,
+    expectedRPID: rpID,
+    requireUserVerification: false,
+  }).then(result => {
+    if (!result.verified || !result.registrationInfo) {
+      return res.status(400).json({ error: "Passkey verification failed" });
+    }
+    const cred = result.registrationInfo.credential;
+    passkeyStore.add({
+      id: cred.id,
+      publicKey: isoBase64URL.fromBuffer(cred.publicKey),
+      counter: cred.counter || 0,
+      transports: cred.transports || (response.response && response.response.transports) || [],
+      rpId: rpID,
+      label: String(label || "Passkey").substring(0, 64),
+      createdAt: new Date().toISOString(),
+    });
+    res.json({ ok: true });
+  }).catch(e => {
+    console.error("passkey register verify:", e.message || e);
+    res.status(400).json({ error: "Passkey verification failed" });
+  });
+});
+
+// Sign-in step 1: challenge (401 if no passkey was ever saved for this site).
+app.post("/passkey/login/options", (req, res) => {
+  const rpID = webAuthnRpID(req);
+  const creds = passkeyStore.getAll().filter(c => c.rpId === rpID);
+  if (!creds.length) return res.status(401).json({ error: "No passkey saved for this site yet" });
+  generateAuthenticationOptions({
+    rpID,
+    allowCredentials: creds.map(c => ({ id: c.id, transports: c.transports })),
+    userVerification: "preferred",
+    timeout: 60000,
+  }).then(options => {
+    putChallenge("auth", options.challenge);
+    res.json({ options });
+  }).catch(e => {
+    console.error("passkey login options:", e);
+    res.status(500).json({ error: "Could not create sign-in options" });
+  });
+});
+
+// Sign-in step 2: verify the assertion and hand back a short-lived join token.
+app.post("/passkey/login/verify", (req, res) => {
+  const { response } = req.body || {};
+  if (!response || !response.response || !response.response.clientDataJSON) {
+    return res.status(400).json({ error: "Bad passkey response" });
+  }
+  const clientData = parseClientData(response);
+  if (!clientData || clientData.type !== "webauthn.get") {
+    return res.status(400).json({ error: "Bad client data" });
+  }
+  const expectedChallenge = takeChallenge("auth", clientData.challenge);
+  if (!expectedChallenge) return res.status(400).json({ error: "Passkey challenge expired — try again" });
+  const rpID = webAuthnRpID(req);
+  const origin = webAuthnOrigin(req);
+  const cred = passkeyStore.find(response.id);
+  if (!cred || cred.rpId !== rpID) return res.status(401).json({ error: "Unknown passkey for this site" });
+  verifyAuthenticationResponse({
+    response,
+    expectedChallenge,
+    expectedOrigin: origin,
+    expectedRPID: rpID,
+    credential: {
+      id: cred.id,
+      publicKey: isoBase64URL.toBuffer(cred.publicKey),
+      counter: cred.counter || 0,
+      transports: cred.transports,
+    },
+    requireUserVerification: false,
+  }).then(result => {
+    if (!result.verified) return res.status(401).json({ error: "Passkey verification failed" });
+    const newCounter = result.authenticationInfo.newCounter || 0;
+    // Reject cloned authenticators (both counters known and not increasing).
+    if (newCounter > 0 && (cred.counter || 0) > 0 && newCounter <= cred.counter) {
+      return res.status(401).json({ error: "Passkey failed a security check" });
+    }
+    passkeyStore.updateCounter(cred.id, newCounter);
+    res.json({ token: issuePrivateToken() });
+  }).catch(e => {
+    console.error("passkey login verify:", e.message || e);
+    res.status(401).json({ error: "Passkey verification failed" });
+  });
+});
 
 const sanitize = (name) => name.replace(/[^a-zA-Z0-9._-]/g, "_").substring(0, 100);
 const storage = multer.diskStorage({
@@ -198,10 +408,11 @@ io.on("connection", (socket) => {
   });
 
   socket.on("join-room", (data) => {
-    const { room, password } = data;
+    const { room, password, passkeyToken } = data;
     if (room === "private") {
-      const hashed = crypto.createHash('sha256').update(password || '').digest('hex');
-      if (hashed !== PRIVATE_PASSWORD_HASH) {
+      // Unlock with either the room password or a fresh passkey sign-in token.
+      const unlocked = verifyPrivateToken(passkeyToken) || checkPrivatePassword(password);
+      if (!unlocked) {
         socket.emit("error-msg", { message: "Wrong password" });
         return;
       }

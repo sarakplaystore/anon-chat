@@ -34,6 +34,12 @@ body { font-family: -apple-system, sans-serif; background: #0d0d0d; color: #fff;
 .password-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.9); display: flex; justify-content: center; align-items: center; z-index: 200; }
 .password-modal input { padding: 12px; border-radius: 8px; border: none; font-size: 16px; margin-right: 8px; width: 200px; }
 .password-modal button { padding: 12px 20px; border: none; border-radius: 8px; background: #00d4aa; cursor: pointer; font-weight: bold; }
+.pw-card { max-width: 300px; }
+.pk-row { display: flex; align-items: center; gap: 7px; margin-top: 12px; font-size: 13px; color: #aaa; cursor: pointer; user-select: none; }
+.pk-row input { width: auto; margin: 0; }
+.pk-btn { display: block; width: 100%; margin-top: 10px; padding: 11px !important; background: #2a2a2a !important; color: #00d4aa !important; }
+.pk-hint { margin-top: 10px; font-size: 12px; line-height: 1.5; color: #ffbb66; max-width: 260px; }
+.pk-hint.err { color: #ff6b6b; }
 .hidden { display: none !important; }
 .push-banner { display: none; align-items: center; gap: 10px; padding: 10px 12px; background: #14342b; border-bottom: 1px solid #00d4aa; font-size: 14px; flex-shrink: 0; }
 .push-banner.show { display: flex; }
@@ -97,10 +103,15 @@ body { font-family: -apple-system, sans-serif; background: #0d0d0d; color: #fff;
 </div>
 
 <div class="password-modal hidden" id="passwordModal">
-  <div>
+  <div class="pw-card">
     <p style="margin-bottom:12px">🔒 Enter private room password:</p>
     <input type="password" id="passwordInput" placeholder="Password">
     <button onclick="joinPrivate()">Join</button>
+    <label class="pk-row hidden" id="savePasskeyRow">
+      <input type="checkbox" id="savePasskeyChk"> 💾 Save a passkey on this device (skip the password next time)
+    </label>
+    <button class="pk-btn hidden" id="passkeyLoginBtn">🔑 Sign in with passkey</button>
+    <div class="pk-hint hidden" id="pkHint"></div>
   </div>
 </div>
 
@@ -150,6 +161,7 @@ socket.on('room-joined', (data) => {
   messagesEl.innerHTML = '';
   data.messages.forEach(m => renderMessage(m));
   scrollToBottom();
+  if (pendingPasskeyMsg) { systemMsg(pendingPasskeyMsg); pendingPasskeyMsg = ''; }
   
   document.querySelectorAll('.room-btn[data-room]').forEach(b => {
     b.classList.toggle('active', b.dataset.room === currentRoom);
@@ -240,6 +252,7 @@ document.querySelectorAll('.room-btn[data-room]').forEach(btn => {
     const room = btn.dataset.room;
     if (room === 'private' && currentRoom !== 'private') {
       passwordModal.classList.remove('hidden');
+      updatePasskeyUI();
       passwordInput.focus();
     } else {
       socket.emit('join-room', { room });
@@ -247,11 +260,172 @@ document.querySelectorAll('.room-btn[data-room]').forEach(btn => {
   });
 });
 
-function joinPrivate() {
+// --- Passkeys (WebAuthn) — passwordless unlock for #Private ---
+// Requires a secure context (HTTPS or localhost); the UI explains when it's missing.
+const savePasskeyRow = document.getElementById('savePasskeyRow');
+const savePasskeyChk = document.getElementById('savePasskeyChk');
+const passkeyLoginBtn = document.getElementById('passkeyLoginBtn');
+const pkHint = document.getElementById('pkHint');
+let pendingPasskeyMsg = '';
+
+function passkeyApiAvailable() {
+  return !!window.PublicKeyCredential && !!(navigator.credentials && navigator.credentials.create);
+}
+
+function updatePasskeyUI() {
+  const available = passkeyApiAvailable();
+  const secure = window.isSecureContext;
+  savePasskeyRow.classList.toggle('hidden', !(available && secure));
+  passkeyLoginBtn.classList.toggle('hidden', !(available && secure));
+  if (available && !secure) {
+    pkHint.textContent = '🔑 Passkeys need a secure (HTTPS) connection. Add TLS (see README) to enable them.';
+    pkHint.classList.remove('hidden', 'err');
+  } else {
+    pkHint.classList.add('hidden');
+  }
+}
+
+function pkHintError(msg) {
+  pkHint.textContent = msg;
+  pkHint.classList.remove('hidden');
+  pkHint.classList.add('err');
+}
+
+function b64ToBuf(s) {
+  const b = s.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(b + '='.repeat((4 - (b.length % 4)) % 4)), c => c.charCodeAt(0));
+}
+
+function bufToB64(buf) {
+  let s = '';
+  new Uint8Array(buf).forEach(c => { s += String.fromCharCode(c); });
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function passkeyResponseJSON(cred) {
+  return {
+    id: cred.id,
+    rawId: bufToB64(cred.rawId),
+    type: cred.type,
+    clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+    authenticatorAttachment: cred.authenticatorAttachment || undefined,
+    response: cred.response.attestationObject !== undefined ? {
+      clientDataJSON: bufToB64(cred.response.clientDataJSON),
+      attestationObject: bufToB64(cred.response.attestationObject),
+      transports: cred.response.getTransports ? cred.response.getTransports() : []
+    } : {
+      clientDataJSON: bufToB64(cred.response.clientDataJSON),
+      authenticatorData: bufToB64(cred.response.authenticatorData),
+      signature: bufToB64(cred.response.signature),
+      userHandle: cred.response.userHandle ? bufToB64(cred.response.userHandle) : undefined
+    }
+  };
+}
+
+// Save a passkey on this device (proves knowledge of the room password first).
+async function savePasskey(password) {
+  const optRes = await fetch('/passkey/register/options', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password, label: 'This device' })
+  });
+  if (optRes.status === 401) {
+    const e = new Error('Wrong password');
+    e.status = 401;
+    throw e;
+  }
+  if (!optRes.ok) throw new Error('Could not start passkey setup');
+  const { options } = await optRes.json();
+  const cred = await navigator.credentials.create({
+    publicKey: {
+      ...options,
+      challenge: b64ToBuf(options.challenge),
+      excludeCredentials: (options.excludeCredentials || []).map(c => ({ ...c, id: b64ToBuf(c.id) }))
+    }
+  });
+  const verRes = await fetch('/passkey/register/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label: 'This device', response: passkeyResponseJSON(cred) })
+  });
+  if (!verRes.ok) {
+    let msg = 'Passkey verification failed';
+    try { msg = (await verRes.json()).error || msg; } catch {}
+    throw new Error(msg);
+  }
+}
+
+// Sign in to #Private with a saved passkey instead of the password.
+async function passkeyLogin() {
+  pkHint.classList.add('hidden');
+  pkHint.classList.remove('err');
+  try {
+    const optRes = await fetch('/passkey/login/options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    const data = await optRes.json().catch(() => ({}));
+    if (!optRes.ok) {
+      pkHintError('🔑 ' + (data.error || 'Passkey sign-in is unavailable.'));
+      return;
+    }
+    const { options } = data;
+    const cred = await navigator.credentials.get({
+      publicKey: {
+        ...options,
+        challenge: b64ToBuf(options.challenge),
+        allowCredentials: (options.allowCredentials || []).map(c => ({ ...c, id: b64ToBuf(c.id) }))
+      }
+    });
+    const verRes = await fetch('/passkey/login/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ response: passkeyResponseJSON(cred) })
+    });
+    const data2 = await verRes.json().catch(() => ({}));
+    if (!verRes.ok) {
+      pkHintError('🔑 ' + (data2.error || 'Passkey verification failed.'));
+      return;
+    }
+    passwordModal.classList.add('hidden');
+    passwordInput.value = '';
+    socket.emit('join-room', { room: 'private', passkeyToken: data2.token });
+    maybeShowPushBanner();
+  } catch (e) {
+    if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) {
+      pkHintError('Sign-in cancelled.');
+    } else {
+      console.warn('Passkey login failed', e);
+      pkHintError('🔑 Passkey sign-in failed.');
+    }
+  }
+}
+
+passkeyLoginBtn.addEventListener('click', passkeyLogin);
+
+async function joinPrivate() {
   const pw = passwordInput.value;
-  socket.emit('join-room', { room: 'private', password: pw });
+  const wantSave = savePasskeyChk.checked && passkeyApiAvailable() && window.isSecureContext;
+  if (wantSave) {
+    try {
+      await savePasskey(pw);
+      pendingPasskeyMsg = '🔑 Passkey saved — next time use “Sign in with passkey”.';
+    } catch (e) {
+      if (e && e.status === 401) {
+        pkHintError('❌ Wrong password');
+        passwordInput.focus();
+        passwordInput.select();
+        return;
+      }
+      // Passkey setup cancelled or failed — joining with the password still works.
+      console.warn('Passkey save skipped:', e && e.message);
+    }
+  }
   passwordModal.classList.add('hidden');
   passwordInput.value = '';
+  savePasskeyChk.checked = false;
+  socket.emit('join-room', { room: 'private', password: pw });
   maybeShowPushBanner();
 }
 

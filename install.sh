@@ -45,6 +45,39 @@ confirm_yes_no() {
   esac
 }
 
+# Ask for the private room password (hidden input, confirmed twice).
+# Sets PRIVATE_PW. Press Enter to keep the default password "321".
+prompt_private_password() {
+  local pw1="" pw2="" attempt
+  echo ""
+  echo "🔐 Private room password"
+  echo "   Protects the #Private room — min 4 characters."
+  echo "   Press Enter to keep the default password: 321"
+  for attempt in 1 2 3; do
+    read -r -s -p "Password: " pw1
+    echo ""
+    if [ -z "$pw1" ]; then
+      PRIVATE_PW="321"
+      echo "ℹ️  Using the default password. Change it later with:"
+      echo "    docker exec -it anon-chat node set-password.js"
+      return 0
+    fi
+    if [ "${#pw1}" -lt 4 ]; then
+      echo "❌ Too short (min 4 characters). Try again."
+      continue
+    fi
+    read -r -s -p "Confirm password: " pw2
+    echo ""
+    if [ "$pw1" = "$pw2" ]; then
+      PRIVATE_PW="$pw1"
+      return 0
+    fi
+    echo "❌ Passwords do not match. Try again."
+  done
+  echo "❌ Too many attempts."
+  exit 1
+}
+
 array_contains() {
   local needle="$1"
   shift
@@ -548,6 +581,7 @@ version: "3"
 services:
   anon-chat:
     build: .
+    image: anon-chat:local
     container_name: anon-chat
     restart: unless-stopped
     ports:
@@ -563,10 +597,38 @@ else
   echo "📁 Using Docker volume (default)"
 fi
 
+# --- Private room password ---
+if [ -z "${DATA_PRIVATE_PATH:-}" ]; then
+  echo "❌ Private room data path is not set — cannot store the room password."
+  exit 1
+fi
+prompt_private_password
+if [ -f "$DATA_PRIVATE_PATH/password.json" ]; then
+  echo "⚠️  An existing private room password was found — it will be replaced."
+fi
+
 # --- Build and start ---
 cd "$SCRIPT_DIR"
 $COMPOSE down 2>/dev/null || true
 $COMPOSE build
+
+# Encrypt the password (scrypt + random salt, via Node inside the freshly built
+# image) and write it straight into the private data folder. The plaintext is
+# never stored and never written to disk.
+echo "🔒 Encrypting private room password (scrypt)..."
+if ! printf '%s\n%s\n' "$PRIVATE_PW" "$PRIVATE_PW" \
+    | docker run --rm -i -v "$DATA_PRIVATE_PATH:/app/Data/private" anon-chat:local \
+      node set-password.js --stdin --revoke-passkeys >/dev/null; then
+  echo "❌ Failed to encrypt the private room password. Installation aborted."
+  exit 1
+fi
+if [ ! -f "$DATA_PRIVATE_PATH/password.json" ]; then
+  echo "❌ Password file was not created at $DATA_PRIVATE_PATH/password.json. Installation aborted."
+  exit 1
+fi
+chmod 600 "$DATA_PRIVATE_PATH/password.json" 2>/dev/null || true
+echo "✅ Private room password set (scrypt hash: $DATA_PRIVATE_PATH/password.json)"
+
 $COMPOSE up -d
 
 # --- Verify ---
