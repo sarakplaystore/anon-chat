@@ -78,6 +78,30 @@ prompt_private_password() {
   exit 1
 }
 
+# Ask which port the WebUI should be reachable on (default 3000).
+# Sets WEBUI_PORT — used for the docker port mapping and the printed URL.
+prompt_webui_port() {
+  local reply
+  echo ""
+  echo "🌐 WebUI port"
+  echo "   Port the chat is reachable at: http://YOUR_SERVER_IP:<port>"
+  while true; do
+    read -r -p "WebUI port [3000]: " reply
+    reply=${reply:-3000}
+    if ! [[ "$reply" =~ ^[0-9]{1,5}$ ]]; then
+      echo "❌ Port must be a number between 1 and 65535. Try again."
+      continue
+    fi
+    reply=$((10#$reply))
+    if [ "$reply" -lt 1 ] || [ "$reply" -gt 65535 ]; then
+      echo "❌ Port must be between 1 and 65535. Try again."
+      continue
+    fi
+    WEBUI_PORT="$reply"
+    return 0
+  done
+}
+
 array_contains() {
   local needle="$1"
   shift
@@ -309,7 +333,7 @@ if [ "$MODE" = "uninstall" ]; then
   uninstall_anon_chat
   echo ""
   echo "💡 To also remove the project files, delete: $SCRIPT_DIR"
-  echo "   (And remove any Caddy/Nginx config or firewall rule for port 3000 if no longer needed.)"
+  echo "   (And remove any Caddy/Nginx config or firewall rule for the WebUI port if no longer needed.)"
   exit 0
 fi
 
@@ -489,6 +513,10 @@ install_docker
 install_compose
 detect_compose
 
+# --- WebUI port ---
+prompt_webui_port
+echo "🌐 WebUI port: $WEBUI_PORT"
+
 # --- Data location: default to Host folder (option 2) ---
 DATA_CHOICE=2
 
@@ -585,7 +613,7 @@ services:
     container_name: anon-chat
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${WEBUI_PORT}:3000"
     volumes:
       - ${DATA_PUBLIC_PATH}:/app/Data/public
       - ${DATA_PRIVATE_PATH}:/app/Data/private
@@ -638,7 +666,8 @@ echo ""
 if echo "$STATUS" | grep -q "Up"; then
   echo ""
   echo "✅ Anon Chat is running!"
-  echo "🌐 http://$(curl -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}'):3000"
+  echo "🌐 http://$(curl -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}'):${WEBUI_PORT}"
+  echo "🔓 If the page doesn't load, open TCP ${WEBUI_PORT} in the OS + provider firewall (see README)."
   echo ""
   echo "🔒 Add HTTPS to make notifications work (Web Push requires a secure context)."
   echo ""

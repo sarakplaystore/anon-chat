@@ -13,7 +13,7 @@ Anonymous chat with file sharing — Node.js + Socket.IO, ships with Docker and 
 
 ## 🚀 Install on a VPS (fastest)
 
-**Requirements:** a fresh Linux VPS (Ubuntu 20.04+, Debian 11+, CentOS/Rocky/Alma 8+, Fedora, Arch, or Alpine), `root` or `sudo`, and port **3000** opened.
+**Requirements:** a fresh Linux VPS (Ubuntu 20.04+, Debian 11+, CentOS/Rocky/Alma 8+, Fedora, Arch, or Alpine), `root` or `sudo`, and one port opened for the WebUI (default **3000** — you can pick another during install).
 
 ### Option 1 — git clone + auto installer (recommended)
 
@@ -24,7 +24,7 @@ cd anon-chat
 sudo bash install.sh
 ```
 
-The installer auto-detects your OS, installs Docker + Compose if missing, asks you to pick a **private room password**, lets you choose where chat data lives, then builds and starts the container.
+The installer auto-detects your OS, installs Docker + Compose if missing, asks which **port the WebUI** should use, asks you to pick a **private room password**, lets you choose where chat data lives, then builds and starts the container.
 
 ### Option 2 — no git needed (download ZIP/tar and install)
 
@@ -46,11 +46,15 @@ curl -fsSL https://github.com/sarakplaystore/anon-chat/archive/refs/heads/main.t
 http://YOUR_SERVER_IP:3000
 ```
 
+`3000` is the default — if you chose a different port at the installer's **WebUI port** prompt, use that instead (e.g. `http://YOUR_SERVER_IP:8080`). The installer prints your URL when it finishes.
+
 Private room password: whatever you typed during installation (press **Enter** at the prompt to keep the default **`321`** — change it later with `docker exec -it anon-chat node set-password.js`).
 
 ---
 
 ## 🔥 Open the firewall
+
+Examples use the default port **3000** — replace it with the port you chose during installation if you picked a different one.
 
 ```bash
 # Ubuntu / Debian
@@ -60,7 +64,7 @@ sudo ufw allow 3000/tcp
 sudo firewall-cmd --permanent --add-port=3000/tcp && sudo firewall-cmd --reload
 ```
 
-Also open **TCP 3000** in your VPS provider's control panel / security group (DigitalOcean Firewall, AWS Security Group, Hetzner Firewall, etc.), otherwise the page will time out.
+Also open **TCP 3000** (or your chosen port) in your VPS provider's control panel / security group (DigitalOcean Firewall, AWS Security Group, Hetzner Firewall, etc.), otherwise the page will time out.
 
 ---
 
@@ -71,12 +75,13 @@ Also open **TCP 3000** in your VPS provider's control panel / security group (Di
    - choose **Yes** to uninstall first (and separately choose whether to delete saved chat data/uploads — defaults to **No** to keep history), then proceed with reinstalling.
 2. It detects your OS and updates packages.
 3. It installs Docker + Docker Compose (if not present).
-4. It lists disks/mounts with free space:
+4. It asks which **WebUI port** to use (Enter keeps **3000**; any number from 1–65535). The chosen port is written into `docker-compose.yml` as the public port mapping and used in the printed URL — open it in your firewall (see above).
+5. It lists disks/mounts with free space:
    - pick a **number** to browse that disk and drill into folders,
    - press **Enter** to type your own public/private data paths.
-5. It asks for a **private room password** (entered twice, hidden input, min 4 chars — Enter keeps the default `321`). The password is encrypted with **scrypt + a random salt** inside the freshly built container and written to `Data/private/password.json` (mode `600`) — the plain text is never stored or written to disk. Existing saved passkeys are revoked, since they were unlocked by the old password.
-6. It writes `docker-compose.yml` with bind mounts, builds the image, encrypts the password into the data folder and starts it.
-7. It prints the URL and the exact paths of `messages.json` and the `uploads/` folders.
+6. It asks for a **private room password** (entered twice, hidden input, min 4 chars — Enter keeps the default `321`). The password is encrypted with **scrypt + a random salt** inside the freshly built container and written to `Data/private/password.json` (mode `600`) — the plain text is never stored or written to disk. Existing saved passkeys are revoked, since they were unlocked by the old password.
+7. It writes `docker-compose.yml` with bind mounts, builds the image, encrypts the password into the data folder and starts it.
+8. It prints the URL (with your chosen port) and the exact paths of `messages.json` and the `uploads/` folders.
 
 Keep those printed paths — that is where all chat history and files live. Back them up to move servers.
 
@@ -91,7 +96,7 @@ docker compose up -d --build
 docker compose logs -f          # watch logs
 ```
 
-Behind the scenes this builds `Dockerfile` and runs a container named `anon-chat` that restarts automatically (`restart: unless-stopped`).
+Behind the scenes this builds `Dockerfile` and runs a container named `anon-chat` that restarts automatically (`restart: unless-stopped`). It listens on port **3000** — edit the `ports:` mapping in `docker-compose.yml` for a different one (the installer prompts for this instead).
 
 ---
 
@@ -144,6 +149,7 @@ sudo apt install -y caddy
 
 ```caddyfile
 chat.example.com {
+    # use the port you chose during install if it isn't 3000
     reverse_proxy 127.0.0.1:3000
 }
 ```
@@ -152,9 +158,9 @@ chat.example.com {
 sudo systemctl reload caddy
 ```
 
-Caddy gets a free Let's Encrypt certificate automatically. Then open `https://chat.example.com` and close port 3000 to the public if you no longer need it.
+Caddy gets a free Let's Encrypt certificate automatically. Then open `https://chat.example.com` and close the WebUI port (default 3000) to the public if you no longer need it.
 
-> Nginx alternative: `proxy_pass http://127.0.0.1:3000;` plus `client_max_body_size 200m;` and the WebSocket upgrade headers.
+> Nginx alternative: `proxy_pass http://127.0.0.1:3000;` (adjust the port if you changed it) plus `client_max_body_size 200m;` and the WebSocket upgrade headers.
 
 ---
 
@@ -235,7 +241,7 @@ sudo systemctl daemon-reload
 rm -rf ~/anon-chat                         # delete the repo folder
 ```
 
-If you no longer need them, also remove any bind-mounted data folders, Caddy/Nginx site config, and firewall rule for port 3000.
+If you no longer need them, also remove any bind-mounted data folders, Caddy/Nginx site config, and firewall rule for the WebUI port.
 
 ---
 
@@ -249,7 +255,7 @@ docker compose up -d --build
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `PORT` | `3000` | Listening port |
+| `PORT` | `3000` | Port the server listens on inside the container — the public port is chosen at install time and mapped onto it |
 | Private room password | `321` if no password file exists | Chosen by the installer / `set-password.js` — stored as a salted **scrypt** hash in `Data/private/password.json` (never edit `server.js` for this) |
 | `FILE_EXPIRY` | `180` days | Auto-delete uploaded files after this |
 | `MESSAGE_EXPIRY` | `null` | Set ms value to auto-delete messages |
@@ -284,11 +290,11 @@ Private-room upload size is derived from free disk space on the VPS automaticall
 
 | Problem | Fix |
 | --- | --- |
-| Page doesn't load | Port 3000 blocked — open it on the OS firewall **and** the provider firewall |
+| Page doesn't load | WebUI port blocked (default 3000, or the one you chose at install) — open it on the OS firewall **and** the provider firewall |
 | `permission denied` on `install.sh` | Run with `sudo bash install.sh` |
 | Container keeps restarting | `docker compose logs --tail=50` and check the error |
 | Private room rejects a password you set | Run `docker exec -it anon-chat node set-password.js` to set it again (the hash lives in `Data/private/password.json`) |
 | Passkey buttons don't appear | Passkeys need HTTPS (or `localhost`) — add a domain + Caddy, then reload |
 | Notifications never arrive | No HTTPS, or the browser blocked permission — use a domain + Caddy |
-| Uploads fail on big files | Increase `client_max_body_size` in Nginx or upload through Caddy/port 3000 directly |
+| Uploads fail on big files | Increase `client_max_body_size` in Nginx or upload through Caddy/the WebUI port directly |
 | Lost chat history after redeploy | Bind mounts were changed — restore the previous `Data/public` + `Data/private` folders |
