@@ -70,9 +70,10 @@ Also open **TCP 3000** (or your chosen port) in your VPS provider's control pane
 
 ## 🧭 What the installer asks
 
-1. If an existing Anon Chat installation is detected (Docker container, data volumes, or systemd service), it asks whether to **uninstall and reinstall**:
-   - choose **No** (default) to cancel without touching the existing install,
-   - choose **Yes** to uninstall first (and separately choose whether to delete saved chat data/uploads — defaults to **No** to keep history), then proceed with reinstalling.
+1. If an existing Anon Chat installation is detected (Docker container, data volumes, or systemd service), it shows a menu:
+   - **1) Upgrade** — replace the old version and keep your port and data folders (see [Upgrade](#upgrade-to-a-new-version)). Shown for Docker installs only; it finishes here and skips the steps below,
+   - **2) Reinstall** — uninstall first (and separately choose whether to delete saved chat data/uploads — defaults to **No** to keep history), then set everything up again,
+   - **3) Cancel** (default) — leave the existing install untouched.
 2. It detects your OS and updates packages.
 3. It installs Docker + Docker Compose (if not present).
 4. It asks which **WebUI port** to use (Enter keeps **3000**; any number from 1–65535). The chosen port is written into `docker-compose.yml` as the public port mapping and used in the printed URL — open it in your firewall (see above).
@@ -191,10 +192,20 @@ cd ~/anon-chat
 docker compose logs -f                    # logs
 docker compose restart                    # restart
 docker compose down                       # stop
-git pull && docker compose up -d --build  # update to latest version
 ```
 
-You can also re-run `sudo bash install.sh` — if an existing install is found, it asks whether to uninstall and reinstall (keeping your chat data by default), then asks for the private room password again.
+### Upgrade to a new version
+
+```bash
+cd ~/anon-chat
+git pull
+sudo bash install.sh                      # choose 1) Upgrade
+```
+
+- The new version is built **before** the old one is stopped. If it fails to build or start, the old version keeps running or is started again.
+- Your port, data folders/volumes and environment variables are read from the existing container. If `docker-compose.yml` has to be rewritten, the previous file is saved as `docker-compose.yml.bak` — re-add any other custom settings (networks, labels…) from it.
+- It asks whether to **also delete the old chat data**. The default is **No**, which keeps everything. To delete, answer `y` and then type `DELETE`: messages, uploads, passkeys, push subscriptions and the room password are **permanently erased** and you choose a new password. Other files in your data folders are left alone.
+- Running without Docker (systemd)? Use `git pull && npm install --omit=dev && sudo systemctl restart anon-chat` instead.
 
 ### Change the private room password later
 
@@ -280,6 +291,7 @@ Private-room upload size is derived from free disk space on the VPS automaticall
 | `public/service-worker.js` | Push notification service worker |
 | `install.sh` | One-command VPS installer & uninstaller |
 | `test/passkey.test.js` | Password + passkey integration test (`npm test`) |
+| `test/upgrade.test.js` | Installer upgrade test with a fake `docker` (`npm test`) |
 | `Dockerfile` / `docker-compose.yml` | Container build & orchestration |
 | `Data/public`, `Data/private` | `messages.json` per room, `password.json`, `passkeys.json` (Docker volumes by default) |
 | `/tmp/chat-uploads` | Uploaded files (volume `chat-uploads`) |

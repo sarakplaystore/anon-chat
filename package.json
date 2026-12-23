@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test/passkey.test.js",
+    "test": "node test/passkey.test.js && node test/upgrade.test.js",
     "set-password": "node set-password.js"
   },
   "keywords": [],

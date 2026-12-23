@@ -2,3 +2,4 @@ node_modules/
 Data/
 .vapidkeys
 *.log
+docker-compose.yml.bak
