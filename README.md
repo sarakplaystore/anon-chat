@@ -166,9 +166,9 @@ Caddy gets a free Let's Encrypt certificate automatically. Then open `https://ch
 
 ## 🔑 Passkeys (passwordless #Private)
 
-Once HTTPS is in place, the `#Private` password prompt offers two extras:
+Once HTTPS is in place, `#Private` offers two extras:
 
-- **💾 Save a passkey on this device** — after you enter the correct password, tick this box and the browser offers to save a passkey (Face ID, fingerprint, Windows Hello, screen lock PIN, or a synced passkey from your phone/password manager). Registering a passkey still requires the room password, so strangers can't bind one.
+- **🔑 Sign up a passkey** — right after the correct password is accepted, a "Create passkey" step appears and the browser saves a passkey (Face ID, fingerprint, Windows Hello, screen lock PIN, or a synced passkey from your phone/password manager). Registering a passkey still requires the room password, so strangers can't bind one. **Not now** skips the step until the page is reloaded, and it isn't shown on devices whose passkey is still registered.
 - **🔑 Sign in with passkey** — on later visits, click this button instead of typing the password; the browser verifies you locally and the server unlocks the room for that join.
 
 Details:
