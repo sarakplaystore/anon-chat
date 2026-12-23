@@ -11,7 +11,7 @@
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
-const { hashPassword } = require("./password-util");
+const { hashPassword, verifyPassword } = require("./password-util");
 const passkeyStore = require("./passkey-store");
 
 const args = process.argv.slice(2);
@@ -68,7 +68,9 @@ async function main() {
   pw2 = String(pw2 == null ? "" : pw2);
   if (!pw1) fail("Empty password — nothing changed.");
   if (pw1 !== pw2) fail("Passwords do not match — nothing changed.");
-  if (pw1.length < minLen) fail("Password too short (min " + minLen + " characters).");
+  // The installer offers the built-in default ("321") on Enter, so accept it from stdin.
+  const isDefault = useStdin && verifyPassword(pw1, null);
+  if (pw1.length < minLen && !isDefault) fail("Password too short (min " + minLen + " characters).");
 
   const record = hashPassword(pw1);
   const file = passkeyStore.DATA_FILE.replace(/passkeys\.json$/, "password.json");

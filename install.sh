@@ -317,6 +317,224 @@ uninstall_anon_chat() {
   echo "✅ Anon Chat uninstalled."
 }
 
+# --- Upgrade (replace the app, keep port + data locations) ---
+
+# Quote a value for docker-compose.yml ("$" must be doubled for compose).
+yaml_quote() {
+  local s="${1//\'/\'\'}"
+  printf "'%s'" "${s//\$/\$\$}"
+}
+
+# Chats and uploads must live outside the container, or replacing it loses them.
+upgrade_data_is_mounted() {
+  local dests need d found
+  dests=$(docker inspect anon-chat --format '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}') || return 1
+  for need in /app/Data/public /app/Data/private /tmp/chat-uploads/public /tmp/chat-uploads/private; do
+    found=false
+    while IFS= read -r d; do
+      [ -n "$d" ] || continue
+      if [ "$need" = "$d" ] || [[ "$need" == "$d/"* ]]; then found=true; fi
+    done <<< "$dests"
+    [ "$found" = true ] || return 1
+  done
+}
+
+# True when docker-compose.yml here is exactly what created the running container.
+compose_file_is_current() {
+  local running here
+  [ "$COMPOSE_WORKDIR" = "$SCRIPT_DIR" ] && [ -f docker-compose.yml ] || return 1
+  running=$(docker inspect anon-chat --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null) || return 1
+  here=$($COMPOSE config --hash anon-chat 2>/dev/null | awk '$1 == "anon-chat" {print $2}') || return 1
+  [ -n "$here" ] && [ "$here" = "$running" ]
+}
+
+# Write docker-compose.yml from the settings of the existing container.
+write_upgrade_compose() {
+  local ip host cport mtype mname msrc mdst mmode mrw src line image_env
+  local ports=() mounts=() vols=() envs=()
+
+  while IFS='|' read -r ip host cport; do
+    [ -n "$cport" ] || continue
+    [[ "$ip" == *:* ]] && ip="[$ip]"
+    ports+=("$(yaml_quote "${ip:+$ip:}${host:+$host:}$cport")")
+  done < <(docker inspect anon-chat --format '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostIp}}|{{.HostPort}}|{{$p}}{{"\n"}}{{end}}{{end}}')
+
+  while IFS='|' read -r mtype mname msrc mdst mmode mrw; do
+    case "$mtype" in
+      volume) src="data${#vols[@]}"; vols+=("$mname") ;;
+      bind)   src="$msrc" ;;
+      *)      continue ;;
+    esac
+    [ -z "$mmode" ] && [ "$mrw" = false ] && mmode="ro"
+    mounts+=("$(yaml_quote "$src:$mdst${mmode:+:$mmode}")")
+  done < <(docker inspect anon-chat --format '{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.Mode}}|{{.RW}}{{"\n"}}{{end}}')
+
+  # Only variables that were set on the container, not those baked into its image.
+  image_env=$(docker inspect "$CONTAINER_IMAGE_ID" --format '{{range .Config.Env}}{{.}}{{"\n"}}{{end}}' 2>/dev/null || true)
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    grep -qxF -- "$line" <<< "$image_env" || envs+=("$(yaml_quote "$line")")
+  done < <(docker inspect anon-chat --format '{{range .Config.Env}}{{.}}{{"\n"}}{{end}}')
+
+  {
+    echo "services:"
+    echo "  anon-chat:"
+    echo "    build: ."
+    echo "    image: anon-chat:local"
+    echo "    container_name: anon-chat"
+    echo "    restart: unless-stopped"
+    if [ "${#ports[@]}" -gt 0 ]; then echo "    ports:"; printf '      - %s\n' "${ports[@]}"; fi
+    echo "    volumes:"
+    printf '      - %s\n' "${mounts[@]}"
+    if [ "${#envs[@]}" -gt 0 ]; then echo "    environment:"; printf '      - %s\n' "${envs[@]}"; fi
+    if [ "${#vols[@]}" -gt 0 ]; then
+      echo ""
+      echo "volumes:"
+      local i
+      for i in "${!vols[@]}"; do
+        printf '  data%s:\n    external: true\n    name: %s\n' "$i" "$(yaml_quote "${vols[$i]}")"
+      done
+    fi
+  } > docker-compose.yml
+}
+
+# Erase only files Anon Chat created (never the folders themselves).
+# Runs in the new image with the stopped container's own mounts.
+wipe_chat_data() {
+  docker run --rm --volumes-from anon-chat "$1" sh -c '
+    rm -f /app/Data/uploads.json /app/Data/push-subscriptions.json \
+      /app/Data/public/messages.json /app/Data/private/messages.json \
+      /app/Data/private/password.json /app/Data/private/passkeys.json \
+      /app/Data/private/.token-secret &&
+    find /tmp/chat-uploads -type f -exec rm -f {} + &&
+    [ ! -e /app/Data/public/messages.json ] && [ ! -e /app/Data/private/messages.json ]' < /dev/null
+}
+
+# Small state files that older versions keep inside the container itself.
+UPGRADE_STATE_FILES=".vapidkeys Data/uploads.json Data/push-subscriptions.json"
+
+# Create the container, restore state files ($1 = folder), start it, wait until it answers.
+start_upgraded_app() {
+  local f try
+  $COMPOSE up --no-start --no-build || return 1
+  for f in $UPGRADE_STATE_FILES; do
+    if [ -f "$1/$(basename "$f")" ]; then
+      docker cp "$1/$(basename "$f")" "anon-chat:/app/$f" >/dev/null || return 1
+    fi
+  done
+  $COMPOSE start || return 1
+  for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if docker exec anon-chat node -e 'fetch("http://127.0.0.1:" + (process.env.PORT || 3000) + "/limits").then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+upgrade_anon_chat() {
+  detect_compose_optional
+  if [ -z "$COMPOSE" ]; then
+    echo "❌ Docker Compose not found — cannot upgrade. Nothing was changed."
+    exit 1
+  fi
+  if ! upgrade_data_is_mounted; then
+    echo "❌ Some chat data is stored inside the container, so replacing it would lose that data."
+    echo "   Nothing was changed. Copy it out first:"
+    echo "     docker cp anon-chat:/app/Data ./anon-chat-data"
+    echo "     docker cp anon-chat:/tmp/chat-uploads ./anon-chat-uploads"
+    exit 1
+  fi
+
+  echo ""
+  echo "⬆️  Upgrading to the version in: $SCRIPT_DIR"
+  echo "   (To get the latest version, run 'git pull' here before upgrading.)"
+
+  # Ask everything up front — nothing is touched until the new version is built.
+  local delete_data=false reply=""
+  echo ""
+  echo "💾 Chat data: messages, uploads, room password and passkeys."
+  if confirm_yes_no "Also delete the old chat data? (No keeps everything)"; then
+    echo "⚠️  This is permanent and cannot be undone."
+    read -r -p "Type DELETE to confirm: " reply || reply=""
+    if [ "$reply" = "DELETE" ]; then
+      delete_data=true
+      echo "🗑️  Old chat data will be deleted."
+      prompt_private_password
+    else
+      echo "ℹ️  Not confirmed — chat data will be kept."
+    fi
+  fi
+
+  local image="anon-chat:local" wrote_compose=false
+  # Keep a name on the old image so the rollback below always has it.
+  local old_image="anon-chat:previous"
+  docker tag "$CONTAINER_IMAGE_ID" "$old_image"
+  if compose_file_is_current; then
+    image="$CONTAINER_IMAGE_REF"
+  else
+    [ ! -f docker-compose.yml ] || cp docker-compose.yml docker-compose.yml.bak
+    write_upgrade_compose
+    wrote_compose=true
+    echo "✅ docker-compose.yml now uses the existing port and data locations"
+    echo "   (previous file: docker-compose.yml.bak — re-add any other custom settings from it)"
+  fi
+
+  echo "📦 Building the new version (the old one keeps running)..."
+  if ! $COMPOSE build; then
+    docker rmi "$old_image" >/dev/null 2>&1 || true
+    if [ "$wrote_compose" = true ] && [ -f docker-compose.yml.bak ]; then mv docker-compose.yml.bak docker-compose.yml; fi
+    echo "❌ Build failed. The existing version was not changed."
+    exit 1
+  fi
+
+  local state_dir f
+  state_dir=$(mktemp -d)
+  trap "rm -rf -- '$state_dir'" EXIT
+
+  echo "🔄 Replacing the old version..."
+  docker stop anon-chat >/dev/null
+  if [ "$delete_data" = true ]; then
+    # Set the new password last: without password.json the room falls back to the default.
+    if ! wipe_chat_data "$image" ||
+       ! printf '%s\n%s\n' "$PRIVATE_PW" "$PRIVATE_PW" \
+         | docker run --rm -i --volumes-from anon-chat "$image" node set-password.js --stdin --revoke-passkeys >/dev/null; then
+      echo "❌ Could not finish deleting the old data — some of it may already be gone."
+      echo "   The app is stopped so #Private isn't left on the default password. Fix the error above and run the upgrade again."
+      exit 1
+    fi
+    echo "✅ Old chat data deleted, new room password set"
+  else
+    for f in $UPGRADE_STATE_FILES; do
+      docker cp "anon-chat:/app/$f" "$state_dir/" >/dev/null 2>&1 || true
+    done
+  fi
+  docker rm anon-chat >/dev/null
+
+  if ! start_upgraded_app "$state_dir"; then
+    echo "❌ The new version did not start. Logs:"
+    docker logs anon-chat 2>&1 | tail -10 || true
+    echo "↩️  Going back to the previous version..."
+    docker rm -f anon-chat >/dev/null 2>&1 || true
+    if docker tag "$old_image" "$image" && start_upgraded_app "$state_dir"; then
+      docker rmi "$old_image" >/dev/null 2>&1 || true
+      echo "✅ The previous version is running again."
+    else
+      echo "❌ The previous version did not start either. Check: docker logs anon-chat"
+    fi
+    exit 1
+  fi
+
+  docker rmi "$old_image" >/dev/null 2>&1 || true
+
+  echo ""
+  echo "✅ Anon Chat was upgraded and is running!"
+  if [ "$delete_data" = false ]; then
+    echo "💾 Chats, uploads, room password and passkeys were kept."
+  fi
+  echo "🌐 Port: $(docker port anon-chat 2>/dev/null | head -1 | sed 's/.*://')"
+}
+
 # --- Handle uninstall mode or existing installation before installing deps ---
 detect_existing_install
 
@@ -339,13 +557,24 @@ fi
 
 if [ "$HAS_EXISTING" = true ]; then
   print_existing_install
-  if confirm_yes_no "Uninstall the existing installation and reinstall?"; then
+  echo "What would you like to do?"
+  if [ "$HAS_CONTAINER" = true ]; then
+    echo "   1) Upgrade   — replace the old version, keep port and data folders"
+  fi
+  echo "   2) Reinstall — uninstall, then set everything up again"
+  echo "   3) Cancel"
+  EXISTING_CHOICE=""
+  read -r -p "Select [Enter=3 cancel]: " EXISTING_CHOICE || EXISTING_CHOICE=""
+  if [ "$EXISTING_CHOICE" = "1" ] && [ "$HAS_CONTAINER" = true ]; then
+    upgrade_anon_chat
+    exit 0
+  elif [ "$EXISTING_CHOICE" = "2" ]; then
     uninstall_anon_chat
     echo ""
     echo "🔄 Proceeding with reinstall..."
     echo ""
   else
-    echo "ℹ️  Installation cancelled. Existing Anon Chat installation was left unchanged."
+    echo "ℹ️  Cancelled. Existing Anon Chat installation was left unchanged."
     exit 0
   fi
 fi
